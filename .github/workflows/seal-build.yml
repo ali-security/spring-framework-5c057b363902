@@ -1,0 +1,100 @@
+name: Seal build spring-web
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task + selector to run instead of the full spring-web suite (e.g. ':spring-web:test --tests FooTests')"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: Build and test spring-web (JDK 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Write test-report init script
+        run: |
+          cat > "$RUNNER_TEMP/seal-test-report.gradle" <<'EOF'
+          allprojects {
+            tasks.withType(Test) {
+              testLogging {
+                events "failed", "skipped"
+                exceptionFormat "full"
+              }
+              afterSuite { desc, result ->
+                if (desc.parent == null) {
+                  println "TEST SUMMARY ${path}: ${result.resultType} - ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-daemon --no-build-cache --init-script "$RUNNER_TEMP/seal-test-report.gradle" :spring-web:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-daemon --no-build-cache --init-script "$RUNNER_TEMP/seal-test-report.gradle" :spring-web:build -x :spring-web:checkstyleMain -x :spring-web:checkstyleTest -x :spring-web:checkstyleTestFixtures
+          fi
+
+      - name: Upload spring-web jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-web-jar
+          path: spring-web/build/libs/spring-web-5.2.11.RELEASE.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped-test report
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re
+          import xml.etree.ElementTree as ET
+          tests = fails = errors = skips = 0
+          skipped = []
+          for f in sorted(glob.glob("spring-web/build/test-results/test/*.xml")):
+              root = ET.parse(f).getroot()
+              tests += int(root.get("tests", 0)); fails += int(root.get("failures", 0))
+              errors += int(root.get("errors", 0)); skips += int(root.get("skipped", 0))
+              for tc in root.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skipped.append((tc.get("classname"), tc.get("name"), (s.get("message") or "").strip()))
+          def reason(cls, name, msg):
+              if msg:
+                  return msg
+              top = cls.split("$")[0].replace(".", "/")
+              meth = re.sub(r"[\[(].*$", "", name)
+              for ext in ("java", "kt"):
+                  p = "spring-web/src/test/%s/%s.%s" % ("kotlin" if ext == "kt" else "java", top, ext)
+                  if not os.path.exists(p):
+                      continue
+                  lines = open(p, encoding="utf-8").read().splitlines()
+                  for i, l in enumerate(lines):
+                      if re.search(r"\b%s\s*\(" % re.escape(meth), l) and ("void" in l or "fun " in l):
+                          ann = [x.strip() for x in lines[max(0, i - 4):i] if x.strip().startswith("@")]
+                          ann = [a for a in ann if re.match(r"@(Disabled|EnabledForTestGroups|EnabledOn|DisabledOn|EnabledIf|DisabledIf)", a)]
+                          if ann:
+                              return "annotated " + " ".join(ann)
+                          body = " ".join(x.strip() for x in lines[i + 1:i + 8])
+                          m = re.search(r"(assume(?:True|False|That)\s*\(.*?\"[^\"]*\"\s*\))", body)
+                          if m:
+                              return "assumption not met for this parameter: " + m.group(1)
+              return "skipped by the test itself (assumption)"
+          print("=== spring-web test results (from JUnit XML) ===")
+          print("tests=%d passed=%d failures=%d errors=%d skipped=%d" % (tests, tests - fails - errors - skips, fails, errors, skips))
+          for cls, name, msg in skipped:
+              print("SKIPPED %s.%s -- reason: %s" % (cls, name, reason(cls, name, msg)))
+          EOF
